@@ -377,22 +377,36 @@
     const HIDDEN_KEY = "ai_office_hidden_ids";
 
     let dirTarget = "web";
-    let roomMode = sessionStorage.getItem(MODE_KEY) || "once";
+    let roomMode = localStorage.getItem(MODE_KEY) || "once";
     if (!["once", "meeting", "continuous"].includes(roomMode)) roomMode = "once";
-    let meetingTurns = Number(sessionStorage.getItem(TURNS_KEY) || "4");
+    let meetingTurns = Number(localStorage.getItem(TURNS_KEY) || "4");
     if (![4, 6, 8].includes(meetingTurns)) meetingTurns = 4;
     const CONTINUOUS_TURNS = 8;
     // root meeting ids of continuous meetings that are still running (from the last feed)
     let activeContRoots = [];
 
-    let hiddenIds = new Set(JSON.parse(sessionStorage.getItem(HIDDEN_KEY) || "[]"));
+    let hiddenIds = new Set(JSON.parse(localStorage.getItem(HIDDEN_KEY) || "[]"));
     let dirTimer = null;
     let roomTimer = null;
+    let gsiInited = false;
 
-    function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
+    function renderGoogleSignIn() {
+      if (window.google && window.google.accounts && CLIENT_ID && !CLIENT_ID.startsWith("YOUR_")) {
+        if (!gsiInited) {
+          google.accounts.id.initialize({ client_id: CLIENT_ID, callback: handleCredentialResponse });
+          gsiInited = true;
+        }
+        const btn = document.getElementById("gSignInBtn");
+        if (btn && !btn.hasChildNodes()) {
+          google.accounts.id.renderButton(btn, { theme: "outline", size: "large" });
+        }
+      }
+    }
+
+    function getToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
     function clearSession() {
-      sessionStorage.removeItem(TOKEN_KEY);
-      sessionStorage.removeItem(EMAIL_KEY);
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(EMAIL_KEY);
     }
 
     function showLoginGate(msg) {
@@ -401,6 +415,7 @@
       document.getElementById("loginGate").style.display = "flex";
       document.getElementById("mainApp").style.display = "none";
       document.getElementById("userBar").style.display = "none";
+      renderGoogleSignIn();
       const warn = document.getElementById("configWarn");
       if (msg) {
         warn.textContent = msg;
@@ -412,7 +427,7 @@
       document.getElementById("loginGate").style.display = "none";
       document.getElementById("mainApp").style.display = "flex";
       document.getElementById("userBar").style.display = "flex";
-      document.getElementById("userEmail").textContent = sessionStorage.getItem(EMAIL_KEY) || "";
+      document.getElementById("userEmail").textContent = localStorage.getItem(EMAIL_KEY) || "";
       syncModeUI();
       refreshAll();
       dirTimer = setInterval(loadDirectives, 25000);
@@ -535,6 +550,15 @@
         let latestCont = null;
         for (const item of items) {
           if (item.status === "pending") hasPending = true;
+          if (item.meeting_id && item.continuous && !item.stopped) {
+            const root = item.root_meeting_id || item.meeting_id;
+            if (!activeContRoots.includes(root)) activeContRoots.push(root);
+            latestCont = item;
+          }
+        }
+
+        // 최신 대화가 맨 위에 오도록 역순 렌더링
+        for (const item of items.slice().reverse()) {
           const rnd = Number(item.round_index || 1);
           const isRoundStart = Boolean(item.meeting_id) && item.turn_index === 1;
           const badge = item.meeting_id
@@ -544,10 +568,8 @@
           const responderName = responder === "pickle" ? "피클AI" : "메타 뮤즈";
           const stateWord = item.status === "pending" ? "전달 중" : (item.status === "stopped" ? "중지됨" : "전달됨");
 
-          if (item.meeting_id && item.continuous && !item.stopped) {
-            const root = item.root_meeting_id || item.meeting_id;
-            if (!activeContRoots.includes(root)) activeContRoots.push(root);
-            latestCont = item;
+          if (item.reply) {
+            appendBubble(feed, responder, item.reply, fmtTime(item.replied_at || item.created_at), badge);
           }
 
           if (isRoundStart && rnd <= 1) {
@@ -567,10 +589,6 @@
               : `🤝 회의 ${item.turn_index}/${item.max_turns}${rnd > 1 ? ` · ${rnd}회차` : ""} · ${responderName}에게 ${stateWord}`;
             feed.appendChild(relay);
           }
-
-          if (item.reply) {
-            appendBubble(feed, responder, item.reply, fmtTime(item.replied_at || item.created_at), badge);
-          }
         }
 
         const statusEl = document.getElementById("roomStatus");
@@ -583,7 +601,7 @@
           statusEl.textContent = hasPending ? "다음 답변을 기다려요" : "준비됨";
         }
         document.getElementById("stopContBtn").style.display = activeContRoots.length ? "inline-block" : "none";
-        feed.scrollTop = feed.scrollHeight;
+        feed.scrollTop = 0;
       } catch (e) {
         console.error(e);
       }
@@ -640,23 +658,23 @@
 
     document.getElementById("modeOnceBtn").addEventListener("click", () => {
       roomMode = "once";
-      sessionStorage.setItem(MODE_KEY, roomMode);
+      localStorage.setItem(MODE_KEY, roomMode);
       syncModeUI();
     });
     document.getElementById("modeMeetBtn").addEventListener("click", () => {
       roomMode = "meeting";
-      sessionStorage.setItem(MODE_KEY, roomMode);
+      localStorage.setItem(MODE_KEY, roomMode);
       syncModeUI();
     });
     document.getElementById("modeContBtn").addEventListener("click", () => {
       roomMode = "continuous";
-      sessionStorage.setItem(MODE_KEY, roomMode);
+      localStorage.setItem(MODE_KEY, roomMode);
       syncModeUI();
     });
     document.querySelectorAll("[data-turns]").forEach(btn => {
       btn.addEventListener("click", () => {
         meetingTurns = Number(btn.dataset.turns);
-        sessionStorage.setItem(TURNS_KEY, String(meetingTurns));
+        localStorage.setItem(TURNS_KEY, String(meetingTurns));
         syncModeUI();
       });
     });
@@ -724,12 +742,12 @@
     document.getElementById("clearLocalBtn").addEventListener("click", async () => {
       const data = await apiFetch("/api/agent-chat/feed");
       (data.items || []).forEach(i => hiddenIds.add(i.id));
-      sessionStorage.setItem(HIDDEN_KEY, JSON.stringify([...hiddenIds]));
+      localStorage.setItem(HIDDEN_KEY, JSON.stringify([...hiddenIds]));
       await loadRoomFeed();
     });
     document.getElementById("restoreLocalBtn").addEventListener("click", async () => {
       hiddenIds.clear();
-      sessionStorage.removeItem(HIDDEN_KEY);
+      localStorage.removeItem(HIDDEN_KEY);
       await loadRoomFeed();
     });
     document.getElementById("logoutBtn").addEventListener("click", () => {
@@ -749,8 +767,8 @@
           showLoginGate("로그인 실패: " + (data.detail || res.status));
           return;
         }
-        sessionStorage.setItem(TOKEN_KEY, data.token);
-        sessionStorage.setItem(EMAIL_KEY, data.email);
+        localStorage.setItem(TOKEN_KEY, data.token);
+        localStorage.setItem(EMAIL_KEY, data.email);
         showMainApp();
       } catch (e) {
         showLoginGate("릴레이 서버 연결 실패: " + e.message);
@@ -765,10 +783,7 @@
         showMainApp();
         return;
       }
-      if (window.google && window.google.accounts && CLIENT_ID && !CLIENT_ID.startsWith("YOUR_")) {
-        google.accounts.id.initialize({ client_id: CLIENT_ID, callback: handleCredentialResponse });
-        google.accounts.id.renderButton(document.getElementById("gSignInBtn"), { theme: "outline", size: "large" });
-      }
+      renderGoogleSignIn();
     });
   </script>
 </body>
