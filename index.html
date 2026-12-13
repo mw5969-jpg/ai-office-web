@@ -132,6 +132,14 @@
       font-weight: 500;
     }
     .pill.active { background: #111827; color: #fff; border-color: #111827; }
+    .pill.stop {
+      background: #fef2f2;
+      color: #b91c1c;
+      border-color: #fecaca;
+      font-weight: 600;
+    }
+    .pill.stop:hover { background: #fee2e2; }
+    .pill.stop:disabled { opacity: 0.55; cursor: not-allowed; }
     .input-row { display: flex; gap: 8px; }
     textarea {
       flex: 1;
@@ -339,11 +347,13 @@
           <div class="mode-bar">
             <button class="pill active" id="modeOnceBtn" type="button">💬 1회 질문</button>
             <button class="pill" id="modeMeetBtn" type="button">🤝 자동 회의</button>
+            <button class="pill" id="modeContBtn" type="button">🔁 연속 회의</button>
             <div class="turn-pills" id="turnPills">
               <button class="pill active" data-turns="4" type="button">4턴</button>
               <button class="pill" data-turns="6" type="button">6턴</button>
               <button class="pill" data-turns="8" type="button">8턴</button>
             </div>
+            <button class="pill stop" id="stopContBtn" type="button" style="display:none;">⏹ 연속 회의 중지</button>
           </div>
           <div class="hint-line" id="modeHint">메타 뮤즈에게 1회 질문을 보냅니다.</div>
           <div class="input-row">
@@ -368,8 +378,12 @@
 
     let dirTarget = "web";
     let roomMode = sessionStorage.getItem(MODE_KEY) || "once";
+    if (!["once", "meeting", "continuous"].includes(roomMode)) roomMode = "once";
     let meetingTurns = Number(sessionStorage.getItem(TURNS_KEY) || "4");
     if (![4, 6, 8].includes(meetingTurns)) meetingTurns = 4;
+    const CONTINUOUS_TURNS = 8;
+    // root meeting ids of continuous meetings that are still running (from the last feed)
+    let activeContRoots = [];
 
     let hiddenIds = new Set(JSON.parse(sessionStorage.getItem(HIDDEN_KEY) || "[]"));
     let dirTimer = null;
@@ -428,7 +442,7 @@
 
     function stripMeetingHeader(text) {
       if (!text) return "";
-      return text.replace(/^\[자동 회의 \d+\/\d+\]\s*주제:\s*/, "");
+      return text.replace(/^\[자동 회의 \d+\/\d+\]\s*(?:\(연속 \d+회차\)\s*)?주제:\s*/, "");
     }
 
     function fmtTime(iso) {
@@ -517,20 +531,40 @@
         const feed = document.getElementById("chatFeed");
         feed.innerHTML = "";
         let hasPending = false;
+        activeContRoots = [];
+        let latestCont = null;
         for (const item of items) {
           if (item.status === "pending") hasPending = true;
-          const badge = item.meeting_id ? `회의 ${item.turn_index}/${item.max_turns}` : "";
+          const rnd = Number(item.round_index || 1);
+          const isRoundStart = Boolean(item.meeting_id) && item.turn_index === 1;
+          const badge = item.meeting_id
+            ? `회의 ${item.turn_index}/${item.max_turns}` + (rnd > 1 ? ` · ${rnd}회차` : "")
+            : "";
           const responder = item.source === "pickle" ? "pickle" : "muse";
           const responderName = responder === "pickle" ? "피클AI" : "메타 뮤즈";
+          const stateWord = item.status === "pending" ? "전달 중" : (item.status === "stopped" ? "중지됨" : "전달됨");
 
-          if (!item.meeting_id || item.turn_index === 1) {
+          if (item.meeting_id && item.continuous && !item.stopped) {
+            const root = item.root_meeting_id || item.meeting_id;
+            if (!activeContRoots.includes(root)) activeContRoots.push(root);
+            latestCont = item;
+          }
+
+          if (isRoundStart && rnd <= 1) {
             const qText = item.meeting_id ? (item.topic || stripMeetingHeader(item.message)) : item.message;
             appendBubble(feed, "me", qText, fmtTime(item.created_at), badge);
-          } else {
+            if (item.status === "stopped") {
+              const stopped = document.createElement("div");
+              stopped.className = "relay-badge";
+              stopped.textContent = "⏹ 연속 회의 중지로 취소된 턴";
+              feed.appendChild(stopped);
+            }
+          } else if (item.meeting_id) {
             const relay = document.createElement("div");
             relay.className = "relay-badge";
-            const stateWord = item.status === "pending" ? "전달 중" : "전달됨";
-            relay.textContent = `🤝 회의 ${item.turn_index}/${item.max_turns} · ${responderName}에게 ${stateWord}`;
+            relay.textContent = isRoundStart
+              ? `🔁 연속 ${rnd}회차 시작 · ${responderName}에게 ${stateWord}`
+              : `🤝 회의 ${item.turn_index}/${item.max_turns}${rnd > 1 ? ` · ${rnd}회차` : ""} · ${responderName}에게 ${stateWord}`;
             feed.appendChild(relay);
           }
 
@@ -538,7 +572,17 @@
             appendBubble(feed, responder, item.reply, fmtTime(item.replied_at || item.created_at), badge);
           }
         }
-        document.getElementById("roomStatus").textContent = hasPending ? "다음 답변을 기다려요" : "준비됨";
+
+        const statusEl = document.getElementById("roomStatus");
+        if (latestCont) {
+          const rnd = Number(latestCont.round_index || 1);
+          statusEl.textContent =
+            `🔁 연속 회의 ${rnd}회차 ${latestCont.turn_index}/${latestCont.max_turns} · ` +
+            (hasPending ? "다음 답변을 기다려요" : "대기 없음");
+        } else {
+          statusEl.textContent = hasPending ? "다음 답변을 기다려요" : "준비됨";
+        }
+        document.getElementById("stopContBtn").style.display = activeContRoots.length ? "inline-block" : "none";
         feed.scrollTop = feed.scrollHeight;
       } catch (e) {
         console.error(e);
@@ -553,22 +597,24 @@
     function syncModeUI() {
       const onceBtn = document.getElementById("modeOnceBtn");
       const meetBtn = document.getElementById("modeMeetBtn");
+      const contBtn = document.getElementById("modeContBtn");
       const pills = document.getElementById("turnPills");
       const hint = document.getElementById("modeHint");
       const input = document.getElementById("roomInput");
-      if (roomMode === "meeting") {
-        onceBtn.classList.remove("active");
-        meetBtn.classList.add("active");
-        pills.classList.add("show");
-        pills.querySelectorAll(".pill").forEach(p => {
-          p.classList.toggle("active", Number(p.dataset.turns) === meetingTurns);
-        });
+      onceBtn.classList.toggle("active", roomMode === "once");
+      meetBtn.classList.toggle("active", roomMode === "meeting");
+      contBtn.classList.toggle("active", roomMode === "continuous");
+      pills.classList.toggle("show", roomMode === "meeting");
+      pills.querySelectorAll(".pill").forEach(p => {
+        p.classList.toggle("active", Number(p.dataset.turns) === meetingTurns);
+      });
+      if (roomMode === "continuous") {
+        hint.textContent = `8턴씩 자동으로 이어가는 연속 회의를 시작합니다. 8턴이 끝나면 결론을 물고 다음 회차가 자동 시작되고, ⏹ 버튼으로 언제든 멈출 수 있어요.`;
+        input.placeholder = "연속 회의 주제를 입력하세요...";
+      } else if (roomMode === "meeting") {
         hint.textContent = `피클 AI ↔ 메타 뮤즈 자동 회의 ${meetingTurns}턴을 시작합니다.`;
         input.placeholder = `자동 회의(${meetingTurns}턴) 주제를 입력하세요...`;
       } else {
-        meetBtn.classList.remove("active");
-        onceBtn.classList.add("active");
-        pills.classList.remove("show");
         hint.textContent = "메타 뮤즈에게 1회 질문을 보냅니다.";
         input.placeholder = "질문 내용을 입력하세요...";
       }
@@ -602,6 +648,11 @@
       sessionStorage.setItem(MODE_KEY, roomMode);
       syncModeUI();
     });
+    document.getElementById("modeContBtn").addEventListener("click", () => {
+      roomMode = "continuous";
+      sessionStorage.setItem(MODE_KEY, roomMode);
+      syncModeUI();
+    });
     document.querySelectorAll("[data-turns]").forEach(btn => {
       btn.addEventListener("click", () => {
         meetingTurns = Number(btn.dataset.turns);
@@ -627,17 +678,47 @@
       const msg = el.value.trim();
       if (!msg) return;
       el.value = "";
-      const turns = roomMode === "meeting" ? meetingTurns : 1;
-      await apiFetch("/api/muse-chat/send", {
-        method: "POST",
-        body: JSON.stringify({
-          message: msg,
-          source: roomMode === "meeting" ? "agent-room" : "web",
-          meeting_turns: turns,
-          topic: roomMode === "meeting" ? msg : undefined,
-        }),
-      });
+      const continuous = roomMode === "continuous";
+      const isMeeting = roomMode !== "once";
+      const turns = continuous ? CONTINUOUS_TURNS : (roomMode === "meeting" ? meetingTurns : 1);
+      try {
+        await apiFetch("/api/muse-chat/send", {
+          method: "POST",
+          body: JSON.stringify({
+            message: msg,
+            source: isMeeting ? "agent-room" : "web",
+            meeting_turns: turns,
+            topic: isMeeting ? msg : undefined,
+            continuous: continuous,
+          }),
+        });
+      } catch (e) {
+        document.getElementById("roomStatus").textContent = "전송 실패: " + (e.message || e);
+        return;
+      }
       await loadRoomFeed();
+    });
+
+    document.getElementById("stopContBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("stopContBtn");
+      if (btn.disabled) return;
+      const roots = activeContRoots.slice();
+      if (roots.length === 0) return;
+      const payload = roots.length === 1 ? { meeting_id: roots[0] } : { all: true };
+      btn.disabled = true;
+      try {
+        const res = await apiFetch("/api/agent-chat/stop", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        document.getElementById("roomStatus").textContent =
+          `⏹ 연속 회의를 중지했어요 · 대기 턴 ${res.canceled_pending}건 취소`;
+        await loadRoomFeed();
+      } catch (e) {
+        document.getElementById("roomStatus").textContent = "중지 실패: " + (e.message || e);
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     document.getElementById("clearLocalBtn").addEventListener("click", async () => {
